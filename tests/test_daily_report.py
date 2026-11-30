@@ -198,3 +198,22 @@ class DailyReportTest(unittest.IsolatedAsyncioTestCase):
             data = (await self.get("ads")).json()
             self.assertEqual(data["metrics"]["cost"], cost)
             self.assertEqual(data["data_ready"], cost is not None)
+
+    async def test_last_microsecond_and_next_midnight(self):
+        self.order("MLB", "2026-11-29T23:59:59.999999-03:00")
+        self.order("MLB", "2026-11-30T00:00:00-03:00")
+        self.live = 1
+        data = (await self.get(site="MLB")).json()
+        self.assertEqual(data["day"]["orders"], 1)
+
+    async def test_erp_token_never_acquired(self):
+        with patch.object(dr.lingxing, "_get_token", side_effect=AssertionError("unexpected renewal")):
+            self.assertIsNone((await self.get()).json()["fx"])
+
+    async def test_bad_optional_and_advertising_pages(self):
+        self.reply["/post-purchase/v1/claims/search"] = httpx.Response(200, json={"paging": {"total": 1}, "data": [None]})
+        self.assertIsNone((await self.get()).json()["claims"])
+        self.ad_rows = [None]
+        response = await self.get("ads")
+        self.assertEqual(response.status_code, 502)
+        self.assertTrue(response.json()["error"]["retryable"])

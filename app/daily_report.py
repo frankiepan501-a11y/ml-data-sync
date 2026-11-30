@@ -7,7 +7,6 @@ from decimal import Decimal
 import json
 import math
 from pathlib import Path
-import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
@@ -52,7 +51,7 @@ def read_cache(seller, start, end, timestamp):
             FROM ml_order_cache o LEFT JOIN ml_shipping_cache s
               ON s.shipment_id=json_extract(o.payload,'$.shipping.id') AND s.seller_id=o.seller_id
             WHERE o.seller_id=? AND (julianday(o.date_closed) IS NULL OR
-              (julianday(o.date_closed)>=julianday(?) AND julianday(o.date_closed)<julianday(?)))
+              (julianday(o.date_closed)>=julianday(?, '-1 second') AND julianday(o.date_closed)<julianday(?, '+1 second')))
         """, (seller, start, end))
         return token, [(json.loads(payload), logistic, fetched) for payload, logistic, fetched in rows]
 
@@ -157,7 +156,7 @@ async def claims(ml, seller, start, end):
         page = await ml.get("/post-purchase/v1/claims/search", params)
         count = total(page)
         rows = page.get("data", page.get("results"))
-        if not isinstance(rows, list):
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise ValueError("missing claims")
         returns += sum(row["type"] == "return" for row in rows)
         params["offset"] += len(rows)
@@ -171,14 +170,7 @@ async def fx(day, currency):
     month = day.strftime("%Y-%m")
     for lookup in (month, (day.replace(day=1)-DAY).strftime("%Y-%m")):
         try:
-            # Reuse the FX helper only when it can complete without obtaining a new ERP token.
-            cached = lingxing._fx_cache.get(lookup, {})
-            ts = now().timestamp()
-            if cached.get("_expires_at", 0) <= ts and not (
-                lingxing._token_cache.get("token") and lingxing._token_cache.get("expires_at", 0) > ts+120
-            ):
-                continue
-            rate = (await lingxing.fetch_fx_rate(lookup)).get(currency)
+            rate = (await lingxing.fetch_fx_rate(lookup, cached_token_only=True)).get(currency)
             if rate and math.isfinite(rate) and rate > 0:
                 return dict(month=month, currency=currency, rate_to_cny=rate,
                             source="lingxing currencyMonth my_rate", fallback_month=lookup if lookup != month else None)
@@ -191,6 +183,8 @@ async def ads(ml, site, day, gross, warnings):
     advertiser = advertising.ADVERTISER_BY_SELLER[STORES[site][0]]
     if site == "MLB":
         accounts = (await ml.get("/advertising/advertisers", {"product_id": "PADS"}))["advertisers"]
+        if not isinstance(accounts, list) or any(not isinstance(a, dict) for a in accounts):
+            raise ValueError("invalid advertisers")
         matches = [a["advertiser_id"] for a in accounts if a["site_id"] == site]
         if advertiser not in matches:
             advertiser = matches[0] if len(matches) == 1 else None
@@ -207,6 +201,11 @@ async def ads(ml, site, day, gross, warnings):
         if summary is None:
             summary = page["metrics_summary"]
         batch = page["results"]
+        if not isinstance(summary, dict) or not isinstance(batch, list) or any(
+            not isinstance(row, dict) or not row.get("item_id") or not isinstance(row.get("metrics"), dict)
+            for row in batch
+        ):
+            raise ValueError("invalid advertising response")
         count = total(page)
         rows.extend(batch)
         if len(rows) == count:
@@ -309,7 +308,7 @@ async def report(request, auth, is_ads):
         return result
     except Failure as exc:
         error = exc
-    except (sqlite3.Error, OSError, httpx.HTTPError, KeyError, TypeError, ValueError, ArithmeticError):
+    except (sqlite3.Error, OSError, httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
         error = Failure(502, "upstream_error", "缓存或上游数据无法核实")
     return JSONResponse(dict(status="error", seller_id=seller, date=raw, error=error.error),
                         status_code=error.status, headers=error.headers)
