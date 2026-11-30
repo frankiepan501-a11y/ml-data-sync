@@ -332,11 +332,15 @@ def _period_parts(period: str) -> tuple[str, str]:
     return f"month_{month}", month
 
 
+def _format_revision(period: str) -> str:
+    return "V5" if period.removeprefix("month_") >= "2026-10" else REPORT_FORMAT_REVISION
+
+
 def _report_identity(period: str, close_mode: str) -> str:
     if close_mode not in VALID_CLOSE_MODES:
         raise ValueError(f"invalid close_mode: {close_mode}")
     base = period if close_mode == "final" else f"{period}::{close_mode}"
-    return f"{base}::{REPORT_FORMAT_REVISION}"
+    return f"{base}::{_format_revision(period)}"
 
 
 def _report_title(month: str, close_mode: str) -> str:
@@ -348,7 +352,7 @@ def _report_title(month: str, close_mode: str) -> str:
             if close_mode == "final"
             else f"美客多毛利报表-{month}-经营暂结"
         )
-    return f"{base}-{REPORT_FORMAT_REVISION}"
+    return f"{base}-{_format_revision(month)}"
 
 
 def revision_cost_rounding_delta(fields: dict[str, Any]) -> float:
@@ -523,6 +527,17 @@ def prepare_report(
                 (33, "VAT估算(RMB)", "-"),
             ):
                 row[column] = _formula(f'={sign}{ref(field)}')
+        # From October onward, RMB is taken from the same approved source.
+        # Local display rounding must never feed back into authoritative RMB.
+        if period >= "month_2026-10":
+            for column, field, sign in (
+                (25, "营收(RMB)", ""), (26, "退款金额(RMB)", "-"),
+                (27, "ML佣金(RMB)", "-"), (28, "物流费(RMB)", "-"),
+                (29, "Full仓储费(RMB)", "-"), (30, "广告费(RMB)", "-"),
+                (33, "VAT估算(RMB)", "-"), (35, "采购成本(RMB)", "-"),
+            ):
+                row[column] = _formula(f'={sign}{ref(field)}')
+            row[36] = _formula(f'=-({ref("头程成本(RMB)")}+{ref("海外仓成本(RMB)")})')
         main_values.append(row)
 
     def sum_field(name: str) -> float:
@@ -674,7 +689,7 @@ def approval_source_hash(records: list[dict[str, Any]]) -> str:
     payload: Any = normalized
     if period >= APPROVAL_HASH_REVISION_START_PERIOD:
         payload = {
-            "report_format_revision": REPORT_FORMAT_REVISION,
+            "report_format_revision": _format_revision(period),
             "records": normalized,
         }
     return hashlib.sha256(

@@ -898,6 +898,9 @@ async def report_sku_recent(
         return {"status": "error", "exc": type(e).__name__, "msg": str(e), "traceback": traceback.format_exc()}
 
 
+from app.seller_protection import seller_covered
+
+
 def _monthly_detail_financial_issues(detail: dict, response) -> list[str]:
     """Return missing fields that make an order unsafe for monthly finance."""
     issues: list[str] = []
@@ -926,7 +929,7 @@ def _monthly_detail_financial_issues(detail: dict, response) -> list[str]:
     for name in ("id", "date_created", "status"):
         if detail.get(name) in (None, ""):
             issues.append(name)
-    if detail.get("status") == "cancelled":
+    if detail.get("status") == "cancelled" and not seller_covered(detail):
         return sorted(set(issues))
 
     order_items = detail.get("order_items")
@@ -1133,7 +1136,7 @@ async def _report_sku_recent_impl(seller_id: int, recent_n: int, parent_user_id:
         month_scope_order_ids = []
         scoped_order_details = []
         for detail in order_details:
-            if detail.get("status") == "cancelled":
+            if detail.get("status") == "cancelled" and not seller_covered(detail):
                 continue
             raw_closed = detail.get("date_closed")
             if not raw_closed:
@@ -2147,12 +2150,14 @@ async def _sync_feishu_monthly_impl(seller_id: int, month: str, period_label: st
     for cr in cached_rows:
         od = cr.get("_payload") or {}
         order_id = int(od.get("id") or 0)
-        # Phase B2.1 fix: skip cancelled orders entirely. They have paid_amount=0
-        # but order_items still show quantity > 0 — including them inflates revenue
-        # and double-counts with the refund field. The cancelled order's
-        # transaction_amount_refunded is also in buyer currency (MXN for CBT),
-        # not seller currency, so it can't be reliably summed.
-        if od.get("status") == "cancelled":
+        # Buyer refund does not imply seller loss: full BRL bpp_covered keeps
+        # seller revenue, native commission, shipping and consumed product costs.
+        protected = seller_covered(od)
+        if protected:
+            protection_issues = _monthly_detail_financial_issues(od, None)
+            if protection_issues:
+                raise HTTPException(422, f"Protected order incomplete order={order_id}: {protection_issues}")
+        if od.get("status") == "cancelled" and not protected:
             cancelled_count += 1
             continue
         order_items_skus: list[tuple[str, int]] = []
@@ -2220,9 +2225,9 @@ async def _sync_feishu_monthly_impl(seller_id: int, month: str, period_label: st
             shipment_keys.setdefault(shipment_id, (shipment_id, seller_id, order_id))
             shipment_to_sku_units.setdefault(shipment_id, []).extend(order_items_skus)
             order_to_sku[order_id] = order_items_skus
-        # Refund total (sum across payments)
+        # Covered buyer refunds are paid by the platform, not seller loss.
         refunded = 0.0
-        for p in (od.get("payments") or []):
+        for p in ([] if protected else (od.get("payments") or [])):
             if float(p.get("transaction_amount_refunded") or 0) and p.get("currency_id") != od.get("currency_id"):
                 raise HTTPException(422, f"退款币种与订单不一致或缺失 order={order_id}；未写入")
             refunded += float(p.get("transaction_amount_refunded") or 0)
