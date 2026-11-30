@@ -32,10 +32,11 @@ class DailyReportTest(unittest.IsolatedAsyncioTestCase):
             CREATE TABLE ml_shipping_cache(shipment_id INTEGER, seller_id INTEGER, payload TEXT);
         """)
         for seller, _, _ in dr.STORES.values():
-            self.conn.execute("INSERT INTO tokens VALUES(?,?,?)", (seller, self.auth, self.clock.timestamp()+3600))
+            self.conn.execute("INSERT INTO tokens VALUES(?,?,?)", (dr.TOKEN_USER.get(seller, seller), self.auth, self.clock.timestamp()+3600))
         self.conn.commit()
         self.requests = []
         self.live = 0
+        self.cbt_packs = []
         self.reply = {}
         self.ad_summary = dict.fromkeys((*dr.advertising.AD_METRIC_KEYS, "units_quantity"), 0)
         self.ad_summary.update(cost=4, prints=10, clicks=1, ctr=10, roas=0)
@@ -53,7 +54,10 @@ class DailyReportTest(unittest.IsolatedAsyncioTestCase):
         self.requests.append(request)
         if path in self.reply:
             return self.reply[path]
-        if path == "/orders/search":
+        if path == "/marketplace/orders/search":
+            packs = self.cbt_packs
+            body = {"paging": {"total": len(packs)}, "results": packs[int(request.url.params["offset"]):][:50]}
+        elif path == "/orders/search":
             body = {"paging": {"total": self.live}}
         elif path.endswith("/claims/search"):
             body = {"paging": {"total": 1}, "data": [{"type": "returns"}]}
@@ -166,6 +170,36 @@ class DailyReportTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(data["claims"])
         self.assertTrue(data["warnings"])
 
+    async def test_cbt_store_uses_parent_token_and_marketplace_packs(self):
+        first = "2026-11-29T10:18:15.000-04:00"
+        self.order("CBT", first)
+        self.order("CBT", first)
+        self.order("CBT", first, "cancelled")
+        self.order("CBT", "2026-11-29T01:59:59-04:00")
+        self.cbt_packs = [{"id": 1, "orders": [{"id": 11}, {"id": 12}]}, {"id": 2, "orders": [{"id": 13}]}]
+        res = await self.get(site="CBT")
+        self.assertEqual(res.status_code, 200, res.text)
+        data = res.json()
+        self.assertEqual((data["site_id"], data["api_site_id"], data["currency"]), ("CBT", "MLM", "USD"))
+        self.assertEqual((data["day"]["orders"], data["day"]["cancelled_orders"]), (2, 1))
+        self.assertEqual(data["source"]["live_total"], 3)
+        search = next(r for r in self.requests if r.url.path == "/marketplace/orders/search").url.params
+        self.assertEqual((search["seller"], search["date_closed.from"]), ("1502236229", "2026-11-29T00:00:00.000-06:00"))
+        self.assertNotIn("order.date_closed.from", search)
+        claim = next(r for r in self.requests if r.url.path.endswith("/claims/search")).url.params
+        self.assertEqual(claim["site_id"], "MLM")
+        self.assertFalse(any(r.url.path == "/orders/search" for r in self.requests))
+        self.cbt_packs = self.cbt_packs[:1]
+        res = await self.get(site="CBT")
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(res.json()["error"]["detail"], dict(live_total=2, cache_valid=2, cache_total=3))
+        self.requests.clear()
+        self.cbt_packs = [{"id": 1, "orders": [{"id": 11}, {"id": 12}]}, {"id": 2, "orders": [{"id": 13}]}]
+        res = await self.get("ads", site="CBT")
+        self.assertEqual(res.status_code, 200, res.text)
+        ads = [r for r in self.requests if r.url.path.endswith("/ads/search")]
+        self.assertTrue(ads and ads[0].url.path == "/marketplace/advertising/MLM/advertisers/501915/product_ads/ads/search")
+
     async def test_ads_gate_and_mlb_discovery(self):
         self.clock = self.clock.replace(hour=20, minute=59)
         response = await self.get("ads")
@@ -222,3 +256,4 @@ class DailyReportTest(unittest.IsolatedAsyncioTestCase):
         response = await self.get("ads")
         self.assertEqual(response.status_code, 502)
         self.assertTrue(response.json()["error"]["retryable"])
+

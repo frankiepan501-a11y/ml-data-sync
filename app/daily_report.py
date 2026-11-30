@@ -17,7 +17,12 @@ import httpx
 from app import advertising, db, lingxing
 
 STORES = {"MLM": (3383185411, "本土3店-墨西哥", "MXN"),
-          "MLB": (2378517428, "巴西本土店", "BRL")}
+          "MLB": (2378517428, "巴西本土店", "BRL"),
+          "CBT": (1502236229, "CBT-FULL 跨境店（墨西哥）", "USD")}
+# CBT-FULL 在墨西哥站售卖，用 CBT 母账号令牌，订单走 /marketplace/orders（按包裹返回）。
+API_SITE = {"CBT": "MLM"}
+TOKEN_USER = {1502236229: 1502520822}
+ZONES = {3383185411: "America/Mexico_City", 2378517428: "America/Sao_Paulo", 1502236229: "America/Mexico_City"}
 TAIPEI = ZoneInfo("Asia/Taipei")
 DAY = timedelta(days=1)
 
@@ -39,11 +44,25 @@ def midnight(day, zone):
     return datetime.combine(day, time.min, zone).isoformat(timespec="milliseconds")
 
 
+def local_closed_date(seller, order):
+    raw = order.get("date_closed")
+    if not raw:
+        raise Failure(502, "order_missing_date_closed", "缓存订单缺少有效付款时间")
+    try:
+        closed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if closed.tzinfo is None:
+            raise ValueError()
+    except (TypeError, ValueError) as exc:
+        raise Failure(502, "order_missing_date_closed", "缓存订单缺少有效付款时间") from exc
+    return closed.astimezone(ZoneInfo(ZONES[seller])).date()
+
+
 def read_cache(seller, start, end, timestamp):
     uri = Path(db.DB_PATH).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         conn.execute("BEGIN")
-        token = conn.execute("SELECT access_token, expires_at FROM tokens WHERE user_id=?", (seller,)).fetchone()
+        token = conn.execute("SELECT access_token, expires_at FROM tokens WHERE user_id=?",
+                             (TOKEN_USER.get(seller, seller),)).fetchone()
         if not token or not token[0] or not token[1] or token[1] < timestamp + 300:
             raise Failure(503, "token_unavailable", "店铺令牌缺失或有效期不足五分钟")
         rows = conn.execute("""
@@ -96,7 +115,6 @@ def add(bucket, units, amount):
 
 
 def aggregate(rows, seller, day, since, currency):
-    from app.main import _site_local_closed_date
     history = defaultdict(lambda: dict(**totals(), cancelled_orders=0, cancelled_amount=Decimal(0)))
     fulfillment = {name: totals() for name in ("full", "other", "unknown")}
     items = {}
@@ -108,10 +126,7 @@ def aggregate(rows, seller, day, since, currency):
             continue
         if status == "cancelled" and not order.get("date_closed"):
             continue
-        try:
-            closed = Date.fromisoformat(_site_local_closed_date(seller, order))
-        except HTTPException as exc:
-            raise Failure(502, "order_missing_date_closed", "缓存订单缺少有效付款时间") from exc
+        closed = local_closed_date(seller, order)
         if not since <= closed <= day:
             continue
         bucket = history[closed]
@@ -146,6 +161,31 @@ def aggregate(rows, seller, day, since, currency):
     current = dict(history[day], fulfillment=fulfillment, partially_refunded_orders=partial)
     ranked = sorted(items.values(), key=lambda x: (-x["gross_sales"], x["item_id"]))
     return current, history, ranked, latest
+
+
+async def live_total(ml, site, seller, start, end):
+    if site not in API_SITE:
+        return total(await ml.get("/orders/search", {"seller": seller, "order.date_closed.from": start,
+                                                     "order.date_closed.to": end, "limit": 1}))
+    # CBT：/marketplace/orders/search 的参数不带 order. 前缀，paging.total 按包裹计，需翻页数包裹里的订单
+    params = {"seller": seller, "date_closed.from": start, "date_closed.to": end, "limit": 50, "offset": 0}
+    packs = orders = 0
+    while True:
+        page = await ml.get("/marketplace/orders/search", params)
+        count, rows = total(page), page.get("results")
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError("invalid marketplace orders")
+        for row in rows:
+            inner = row.get("orders") or [row]
+            if not isinstance(inner, list):
+                raise ValueError("invalid pack")
+            orders += len(inner)
+        packs += len(rows)
+        if packs == count:
+            return orders
+        if not rows or packs > count:
+            raise ValueError("incomplete marketplace orders")
+        params["offset"] = packs
 
 
 async def claims(ml, seller, site, start, end):
@@ -191,7 +231,7 @@ async def ads(ml, site, day, gross, warnings):
             advertiser = matches[0] if len(matches) == 1 else None
     if not advertiser:
         raise Failure(404, "advertiser_not_configured", "该店铺推广账户暂缺")
-    path = f"/marketplace/advertising/{site}/advertisers/{advertiser}/product_ads/ads/search"
+    path = f"/marketplace/advertising/{API_SITE.get(site, site)}/advertisers/{advertiser}/product_ads/ads/search"
     keys = (*advertising.AD_METRIC_KEYS, "ctr", "roas", "units_quantity")
     params = dict(date_from=str(day), date_to=str(day), metrics=",".join(keys),
                   metrics_summary="true", offset=0, limit=50)
@@ -247,9 +287,8 @@ async def report(request, auth, is_ads):
                           "服务鉴权失败") from exc
         if site not in STORES or seller != str(STORES[site][0]):
             raise Failure(400, "invalid_params", "站点与店铺编号不匹配")
-        from app.main import _LOCAL_SELLER_TIMEZONES
         seller, label, currency = STORES[site]
-        zone = ZoneInfo(_LOCAL_SELLER_TIMEZONES[seller])
+        zone = ZoneInfo(ZONES[seller])
         timestamp = now()
         today = timestamp.astimezone(zone).date()
         try:
@@ -270,14 +309,14 @@ async def report(request, auth, is_ads):
         token, rows = await asyncio.to_thread(read_cache, seller, midnight(since, zone), end, timestamp.timestamp())
         current, history, items, latest = aggregate(rows, seller, day, since, currency)
         warnings = []
-        result = dict(status="ok", seller_id=seller, site_id=site, store_label=label, currency=currency,
+        result = dict(status="ok", seller_id=seller, site_id=site, api_site_id=API_SITE.get(site, site),
+                      store_label=label, currency=currency,
                       timezone=zone.key, date=raw, generated_at=timestamp.isoformat(),
                       generated_at_taipei=timestamp.strftime("%Y-%m-%d %H:%M"), warnings=warnings)
         async with httpx.AsyncClient(base_url="https://api.mercadolibre.com", timeout=20,
                 headers={"Authorization": f"Bearer {token[0]}", "api-version": "2"}) as client:
             ml = Mercado(client)
-            live = total(await ml.get("/orders/search", {"seller": seller, "order.date_closed.from": start,
-                                                         "order.date_closed.to": end, "limit": 1}))
+            live = await live_total(ml, site, seller, start, end)
             valid = current["orders"]
             cached = valid + current["cancelled_orders"]  # 平台 /orders/search 的总数含当天已取消订单
             if live != cached:
@@ -287,7 +326,7 @@ async def report(request, auth, is_ads):
                 result.update(await ads(ml, site, day, current["gross_sales"], warnings))
             else:
                 try:
-                    after_sales = await claims(ml, seller, site, start, end)
+                    after_sales = await claims(ml, seller, API_SITE.get(site, site), start, end)
                 except (Failure, httpx.HTTPError, ValueError, KeyError, TypeError):
                     after_sales = None
                     warnings.append("售后数据暂缺")
