@@ -56,7 +56,7 @@ class DailyReportTest(unittest.IsolatedAsyncioTestCase):
         if path == "/orders/search":
             body = {"paging": {"total": self.live}}
         elif path.endswith("/claims/search"):
-            body = {"paging": {"total": 1}, "data": [{"type": "return"}]}
+            body = {"paging": {"total": 1}, "data": [{"type": "returns"}]}
         elif path == "/advertising/advertisers":
             body = {"advertisers": [{"site_id": "MLB", "advertiser_id": 123}]}
         elif path.endswith("/ads/search"):
@@ -90,7 +90,7 @@ class DailyReportTest(unittest.IsolatedAsyncioTestCase):
             self.order(site, first, logistic="fulfillment")
             self.order(site, first, "partially_refunded")
             self.order(site, first, "cancelled")
-            self.live = 2
+            self.live = 3
             res = await self.get(site=site)
             self.assertEqual(res.status_code, 200, res.text)
             data = res.json()
@@ -105,6 +105,11 @@ class DailyReportTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data["mtd"]["orders"], 3)
             self.assertEqual(data["top_items"][0]["units"], 4)
             self.assertEqual(data["claims"]["return_count"], 1)
+            claim = next(r for r in self.requests if r.url.path.endswith("/claims/search")).url.params
+            self.assertEqual((claim["site_id"], claim["players.role"], claim["players.user_id"]), (site, "respondent", str(dr.STORES[site][0])))
+            self.assertEqual(claim["range"], f"date_created:after:{data['window']['from']},before:{data['window']['to']}")
+            self.assertEqual(data["source"]["cache_orders"], 3)
+            self.requests.clear()
             self.assertEqual(len(data["corrections"]), 6)
             self.assertIsNone(data["fx"])
 
@@ -141,7 +146,7 @@ class DailyReportTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 409)
             error = response.json()["error"]
             self.assertTrue(error["retryable"])
-            self.assertEqual(error["detail"], dict(live_total=1, cache_valid=0))
+            self.assertEqual(error["detail"], dict(live_total=1, cache_valid=0, cache_total=0))
 
     async def test_auth_and_throttle_single_attempt(self):
         for status, expected in [(401, 502), (403, 502), (429, 503)]:

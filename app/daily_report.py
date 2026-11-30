@@ -148,9 +148,10 @@ def aggregate(rows, seller, day, since, currency):
     return current, history, ranked, latest
 
 
-async def claims(ml, seller, start, end):
-    params = {"players.role": "respondent", "players.user_id": seller, "range": "date_created",
-              "date_created": f"{start}..{end}", "offset": 0, "limit": 50}
+async def claims(ml, seller, site, start, end):
+    # players.* 不算平台要求的“过滤条件”，必须再带 site_id；日期用 range=date_created:after:…,before:…
+    params = {"players.role": "respondent", "players.user_id": seller, "site_id": site,
+              "range": f"date_created:after:{start},before:{end}", "offset": 0, "limit": 50}
     returns = 0
     while True:
         page = await ml.get("/post-purchase/v1/claims/search", params)
@@ -158,7 +159,7 @@ async def claims(ml, seller, start, end):
         rows = page.get("data", page.get("results"))
         if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise ValueError("missing claims")
-        returns += sum(row["type"] == "return" for row in rows)
+        returns += sum(row["type"] in ("returns", "return") for row in rows)
         params["offset"] += len(rows)
         if params["offset"] == count:
             return dict(opened_count=count, return_count=returns, source="post-purchase/v1/claims/search")
@@ -278,14 +279,15 @@ async def report(request, auth, is_ads):
             live = total(await ml.get("/orders/search", {"seller": seller, "order.date_closed.from": start,
                                                          "order.date_closed.to": end, "limit": 1}))
             valid = current["orders"]
-            if live != valid:
-                raise Failure(409, "cache_incomplete", "实时订单数与缓存有效订单数不一致",
-                              dict(live_total=live, cache_valid=valid))
+            cached = valid + current["cancelled_orders"]  # 平台 /orders/search 的总数含当天已取消订单
+            if live != cached:
+                raise Failure(409, "cache_incomplete", "实时订单数与缓存订单数不一致",
+                              dict(live_total=live, cache_valid=valid, cache_total=cached))
             if is_ads:
                 result.update(await ads(ml, site, day, current["gross_sales"], warnings))
             else:
                 try:
-                    after_sales = await claims(ml, seller, start, end)
+                    after_sales = await claims(ml, seller, site, start, end)
                 except (Failure, httpx.HTTPError, ValueError, KeyError, TypeError):
                     after_sales = None
                     warnings.append("售后数据暂缺")
@@ -301,7 +303,7 @@ async def report(request, auth, is_ads):
                     compare=dict(prev_day=comparison(day-DAY), same_day_last_week=comparison(day-7*DAY)),
                     mtd={"from": str(first), "to": raw, "days": day.day, **mtd},
                     corrections=[{"date": str(day-i*DAY), **history[day-i*DAY]} for i in range(2, corrections+1)])
-            result["source"] = dict(cache_orders=valid+current["cancelled_orders"], live_total=live,
+            result["source"] = dict(cache_orders=cached, live_total=live,
                 cache_complete=True, ml_calls=ml.calls,
                 cache_last_event_at=datetime.fromtimestamp(latest, TAIPEI).isoformat() if latest else None,
                 token_expires_at=datetime.fromtimestamp(token[1], TAIPEI).isoformat())
