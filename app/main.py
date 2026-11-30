@@ -17,6 +17,7 @@ from fastapi.concurrency import run_in_threadpool
 from dotenv import load_dotenv
 
 from app import db
+from app.daily_report import router as daily_report_router
 
 load_dotenv()
 
@@ -43,6 +44,7 @@ def require_service_token(authorization: str | None = Header(default=None)) -> N
 
 from app.final_review_api import router as final_review_router
 app.include_router(final_review_router(require_service_token))
+app.include_router(daily_report_router(require_service_token))
 from app.billing_upload_api import install as install_billing_upload
 install_billing_upload(app, require_service_token)
 
@@ -68,6 +70,8 @@ def health():
     return {
         "ok": True,
         "ad_sync_fail_closed": True,
+        "ml_daily_sales_readonly_20261130": True,
+        "ml_daily_ads_readonly_20261130": True,
         "ad_sync_failure_visible": True,
         "ad_sync_failure_durable": True,
         "ad_sync_failure_restart_safe": True,
