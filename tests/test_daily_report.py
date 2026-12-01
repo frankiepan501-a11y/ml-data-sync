@@ -36,6 +36,7 @@ class DailyReportTest(unittest.IsolatedAsyncioTestCase):
         self.conn.commit()
         self.requests = []
         self.live = 0
+        self.live_results = None
         self.cbt_packs = []
         self.reply = {}
         self.ad_summary = dict.fromkeys((*dr.advertising.AD_METRIC_KEYS, "units_quantity"), 0)
@@ -58,7 +59,12 @@ class DailyReportTest(unittest.IsolatedAsyncioTestCase):
             packs = self.cbt_packs
             body = {"paging": {"total": len(packs)}, "results": packs[int(request.url.params["offset"]):][:50]}
         elif path == "/orders/search":
-            body = {"paging": {"total": self.live}}
+            rows = self.live_results
+            if rows is None:
+                start = request.url.params.get("order.date_closed.from")
+                rows = [{"id": i, "date_closed": start} for i in range(self.live)]
+            off, limit = int(request.url.params.get("offset") or 0), int(request.url.params.get("limit") or 50)
+            body = {"paging": {"total": len(rows)}, "results": rows[off:off + limit]}
         elif path.endswith("/claims/search"):
             body = {"paging": {"total": 1}, "data": [{"type": "returns"}]}
         elif path == "/advertising/advertisers":
@@ -248,6 +254,41 @@ class DailyReportTest(unittest.IsolatedAsyncioTestCase):
     async def test_erp_token_never_acquired(self):
         with patch.object(dr.lingxing, "_get_token", side_effect=AssertionError("unexpected renewal")):
             self.assertIsNone((await self.get()).json()["fx"])
+
+    async def test_live_total_excludes_next_day_spillover(self):
+        # 11/30 本土3店：官方搜索多带回次日 0–1 点付款的 2 单，不应再报 cache_incomplete
+        self.clock = datetime(2026, 12, 1, 23, tzinfo=dr.TAIPEI)
+        self.conn.execute('UPDATE tokens SET expires_at=?', (self.clock.timestamp()+3600,))
+        self.conn.commit()
+        day = [
+            "2026-11-30T08:47:55.000-04:00",
+            "2026-11-30T11:39:19.000-04:00",
+            "2026-11-30T16:51:50.000-04:00",
+            "2026-11-30T17:58:39.000-04:00",
+            "2026-11-30T18:41:34.000-04:00",
+            "2026-11-30T21:38:01.000-04:00",
+            "2026-11-30T21:58:30.000-04:00",
+            "2026-12-01T00:09:15.000-04:00",
+        ]
+        spill = [
+            dict(id=2000019910117656, date_closed="2026-12-01T02:34:24.000-04:00", status="paid"),
+            dict(id=2000019910208010, date_closed="2026-12-01T02:58:24.000-04:00", status="paid"),
+        ]
+        for closed in day:
+            self.order("MLM", closed)
+        self.live_results = [dict(id=i, date_closed=closed, status="paid") for i, closed in enumerate(day, 1)] + spill
+        res = await self.get(site="MLM", date="2026-11-30")
+        self.assertEqual(res.status_code, 200, res.text)
+        data = res.json()
+        self.assertEqual(data["day"]["orders"], 8)
+        self.assertEqual(data["source"]["live_total"], 8)
+        self.assertEqual(data["source"]["cache_orders"], 8)
+        # 缓存真缺 1 单时，即使官方多带次日单，仍应 409
+        self.conn.execute("DELETE FROM ml_order_cache WHERE date_closed=?", (day[-1],))
+        self.conn.commit()
+        res = await self.get(site="MLM", date="2026-11-30")
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(res.json()["error"]["detail"], dict(live_total=8, cache_valid=7, cache_total=7))
 
     async def test_bad_optional_and_advertising_pages(self):
         self.reply["/post-purchase/v1/claims/search"] = httpx.Response(200, json={"paging": {"total": 1}, "data": [None]})

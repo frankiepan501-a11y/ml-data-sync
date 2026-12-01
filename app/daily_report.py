@@ -163,29 +163,44 @@ def aggregate(rows, seller, day, since, currency):
     return current, history, ranked, latest
 
 
+def in_search_window(raw, start, end):
+    # 官方 date_closed 搜索会多带回截止时刻之后约一小时内的订单；只数真正落在 [start, end) 的。
+    # 缺时间或无法解析时无法证明是溢出，仍计入，避免把真实缺缓存误判成完整。
+    if not raw:
+        return True
+    try:
+        closed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if closed.tzinfo is None:
+            return True
+    except (TypeError, ValueError):
+        return True
+    return datetime.fromisoformat(start) <= closed < datetime.fromisoformat(end)
+
+
 async def live_total(ml, site, seller, start, end):
-    if site not in API_SITE:
-        return total(await ml.get("/orders/search", {"seller": seller, "order.date_closed.from": start,
-                                                     "order.date_closed.to": end, "limit": 1}))
-    # CBT：/marketplace/orders/search 的参数不带 order. 前缀，paging.total 按包裹计，需翻页数包裹里的订单
-    params = {"seller": seller, "date_closed.from": start, "date_closed.to": end, "limit": 50, "offset": 0}
-    packs = orders = 0
+    marketplace = site in API_SITE
+    path = "/marketplace/orders/search" if marketplace else "/orders/search"
+    # CBT 参数不带 order. 前缀，paging.total 按包裹计，需翻页再数包裹内订单
+    prefix = "" if marketplace else "order."
+    params = {"seller": seller, f"{prefix}date_closed.from": start,
+              f"{prefix}date_closed.to": end, "limit": 50, "offset": 0}
+    fetched = counted = 0
     while True:
-        page = await ml.get("/marketplace/orders/search", params)
+        page = await ml.get(path, params)
         count, rows = total(page), page.get("results")
         if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-            raise ValueError("invalid marketplace orders")
+            raise ValueError("invalid marketplace orders" if marketplace else "invalid orders")
         for row in rows:
-            inner = row.get("orders") or [row]
+            inner = (row.get("orders") or [row]) if marketplace else [row]
             if not isinstance(inner, list):
                 raise ValueError("invalid pack")
-            orders += len(inner)
-        packs += len(rows)
-        if packs == count:
-            return orders
-        if not rows or packs > count:
-            raise ValueError("incomplete marketplace orders")
-        params["offset"] = packs
+            counted += sum(1 for order in inner if in_search_window(order.get("date_closed"), start, end))
+        fetched += len(rows)
+        if fetched == count:
+            return counted
+        if not rows or fetched > count:
+            raise ValueError("incomplete marketplace orders" if marketplace else "incomplete orders")
+        params["offset"] = fetched
 
 
 async def claims(ml, seller, site, start, end):
