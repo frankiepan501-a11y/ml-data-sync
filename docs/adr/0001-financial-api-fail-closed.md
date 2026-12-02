@@ -36,3 +36,7 @@ Mercado Libre can also return duplicate item rows from the advertising search en
 - A temporary Feishu status/card outage cannot turn an open advertising failure into an approvable month.
 - A SQLite write outage cannot erase the gate on service restart because the independent atomic marker is read on startup-era requests.
 - Legitimate zero spend is still allowed after a successful response whose official summary is zero.
+
+## 日推广指标的切日依据（2026-11-30）
+
+日报使用相同的 date_from 和 date_to 查询指定日期，并核对去重明细和 metrics_summary。北京时间 21:00 为数据更新时间。平台按哪个时区划分该日期仍待与墨西哥、巴西卖家中心的同日导出核对。

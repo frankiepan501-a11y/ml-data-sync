@@ -106,9 +106,14 @@ async def _get_token() -> str:
     return tok
 
 
-async def lx_api(api_path: str, biz_params: dict[str, Any]) -> dict[str, Any]:
+async def lx_api(api_path: str, biz_params: dict[str, Any], *, cached_token_only: bool = False) -> dict[str, Any]:
     """Async wrapper for Lingxing API. Body is JSON; auth is via query string."""
-    token = await _get_token()
+    if cached_token_only:
+        token = _token_cache.get("token")
+        if not token or _token_cache.get("expires_at", 0) <= time.time() + 60:
+            raise RuntimeError("cached ERP token unavailable")
+    else:
+        token = await _get_token()
     ts = str(int(time.time()))
     common = {"access_token": token, "app_key": _app_id(), "timestamp": ts}
     sp = {**common}
@@ -180,13 +185,14 @@ async def fetch_all_products() -> dict[str, dict]:
     return all_p
 
 
-async def fetch_fx_rate(month: str) -> dict[str, float]:
+async def fetch_fx_rate(month: str, *, cached_token_only: bool = False) -> dict[str, float]:
     """Return {currency_code: my_rate_to_cny} for the given YYYY-MM. 1h cached."""
     cached = _fx_cache.get(month)
     if cached and cached.get("_expires_at", 0) > time.time():
         return cached
 
-    r = await lx_api("/erp/sc/routing/finance/currency/currencyMonth", {"date": month})
+    r = await lx_api("/erp/sc/routing/finance/currency/currencyMonth", {"date": month},
+                     cached_token_only=cached_token_only)
     out: dict[str, float] = {}
     for c in r.get("data") or []:
         code = c.get("code")

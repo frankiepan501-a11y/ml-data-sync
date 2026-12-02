@@ -249,14 +249,19 @@ async def _get_json(client: httpx.AsyncClient, url: str, headers: dict, params: 
         # then 672 rows on retry. Do not retry explicit invalid-parameter errors.
         transient_400 = (response.status_code == 400 and not error_code
                          and error_message == "Http status error with code 400")
-        retryable = transient_400 or response.status_code == 429 or 500 <= response.status_code < 600
+        # ML may wrap upstream throttling in an outer HTTP 400 response.
+        # Only accept the observed exact message without an explicit error code.
+        rate_limited = (response.status_code == 429 or
+                        (response.status_code == 400 and not error_code
+                         and error_message == "Http status error with code 429"))
+        retryable = transient_400 or rate_limited or 500 <= response.status_code < 600
         if retryable and attempt < len(retry_delays):
             raw_retry_after = response.headers.get("retry-after")
             try:
                 retry_after = float(raw_retry_after) if raw_retry_after else retry_delays[attempt]
             except ValueError:
                 retry_after = retry_delays[attempt]
-            floor = 60.0 if response.status_code == 429 and not raw_retry_after else (25.0 if transient_400 else 0.0)
+            floor = 60.0 if rate_limited and not raw_retry_after else (25.0 if transient_400 else 0.0)
             await asyncio.sleep(max(retry_after, floor, retry_delays[attempt] if not raw_retry_after else 0.0))
             continue
         raise RuntimeError(

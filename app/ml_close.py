@@ -30,7 +30,7 @@ REPORT_TABLE_ID = os.getenv("FEISHU_BASE_TABLE_ID", "tbl09sRPkX35PDfU")
 BASE_URL = f"https://u1wpma3xuhr.feishu.cn/base/{APP_TOKEN}"
 STATUS_TABLE_NAME = os.getenv("ML_CLOSE_STATUS_TABLE_NAME", "美客多毛利月结状态台")
 STATUS_TABLE_ID_ENV = os.getenv("ML_CLOSE_STATUS_TABLE_ID", "")
-SEPTEMBER_REQUIRED_STORES = frozenset({
+REQUIRED_STORES = frozenset({
     "ML CBT-FULL (1502236229)",
     "ML 巴西本土店 AIRSOFT COMERCIAL",
     "ML 本土3店 DISTRIBUIDOR VALMIGOZ",
@@ -98,7 +98,12 @@ _EMERGENCY_AD_FAILURES: dict[str, dict[str, int]] = {}
 _ACTION_EPOCHS: dict[str, int] = {}
 _ACTION_KEY_EPOCHS: dict[str, dict[str, int]] = {}
 
+DIRECT_FINANCE_FROM = "month_2026-10"
+WAITING_FINANCE = "待财务放行"
+RETIRED_OCTOBER_CARD = "om_x100b60299cdc44a0b07b0aa1964f521"
+
 STATUSES = [
+    WAITING_FINANCE,
     "待数据同步",
     "待CBT上传",
     "待CBT解析",
@@ -452,6 +457,7 @@ def _close_state(
     last_error: str,
     ab_verified: bool = False,
     operating_close_confirmed: bool = False,
+    direct_finance: bool = False,
 ) -> tuple[str, str]:
     if last_error:
         return "异常", "error"
@@ -465,6 +471,8 @@ def _close_state(
         if ab_verified:
             return "待最终核销", "ops_final"
         return "财务已确认暂结", "none"
+    if direct_finance and not ab_verified:
+        return WAITING_FINANCE, "finance_operating"
     if prior_state == "运营已确认":
         return prior_state, "finance_final" if ab_verified else "finance_operating"
     return "待运营确认", "ops_final" if ab_verified else "ops_operating"
@@ -672,6 +680,19 @@ async def _upsert_status(period: str, fields: dict[str, Any], tok: str | None = 
         if _text(r.get("fields", {}).get("周期")) == period:
             rid = r["record_id"]
             break
+    if fields.get("状态") == WAITING_FINANCE:
+        url = f"{FEISHU}/bitable/v1/apps/{APP_TOKEN}/tables/{table_id}/fields"
+        metadata = await _fs_json("GET", f"{url}?page_size=200", tok)
+        state_field = next(
+            field for field in metadata["data"]["items"] if field["field_name"] == "状态"
+        )
+        options = state_field["property"]["options"]
+        if not any(option["name"] == WAITING_FINANCE for option in options):
+            await _fs_json(
+                "PUT", f"{url}/{state_field['field_id']}", tok,
+                {"field_name": "状态", "type": 3,
+                 "property": {"options": [*options, {"name": WAITING_FINANCE}]}},
+            )
     fields = {"周期": period, **fields}
     if rid:
         await _fs_json(
@@ -760,7 +781,7 @@ async def _commit_audit_snapshot(
         latest_state,
         last_error,
         bool(result.get("ab_verified")),
-        current_operating_snapshot,
+        current_operating_snapshot, period >= DIRECT_FINANCE_FROM,
     )
     result.update(
         {
@@ -811,7 +832,7 @@ async def _commit_audit_snapshot(
         if key in latest_result:
             status_result[key] = latest_result[key]
     if _text(latest_result.get("review_source_hash")) == current_report_hash:
-        for key in ("review_source_hash", "review_report_url"):
+        for key in ("review_source_hash", "review_report_url", "direct_finance_message_id"):
             if key in latest_result:
                 status_result[key] = latest_result[key]
     if current_operating_snapshot:
@@ -974,7 +995,7 @@ async def audit(
             gap_map.setdefault(r["record_id"], {"record_id": r["record_id"], "store": store, "sku": sku, "orders": orders, "units": units, "revenue": rev, "gap_types": []})["gap_types"].append("头程/海外仓")
 
     gap_rows = list(gap_map.values())
-    missing_stores = sorted(SEPTEMBER_REQUIRED_STORES - stores) if period == "month_2026-09" else []
+    missing_stores = sorted(REQUIRED_STORES - stores) if period >= "month_2026-09" else []
     cbt_rows = [r for r in rows if "CBT" in _text(r.get("fields", {}).get("店铺"))]
     cbt_state = "已解析" if cbt_rows else "未发现CBT行"
 
@@ -1001,7 +1022,7 @@ async def audit(
         effective_prior_state,
         last_error,
         effective_ab_verified,
-        operating_snapshot_current,
+        operating_snapshot_current, period >= DIRECT_FINANCE_FROM,
     )
 
     result = {
@@ -1267,9 +1288,13 @@ def build_card(kind: str, summary: dict[str, Any], status_fields: dict[str, Any]
             or _text(status_result.get("final_reconciliation_due_on"))
             or _final_reconciliation_due(month)[0]
         )
+        check_fields = (
+            [_field("系统初审", "校验通过，待财务放行")]
+            if period >= DIRECT_FINANCE_FROM
+            else [_field("运营确认人", ops_name), _field("运营确认时间", ops_time)]
+        )
         els.append({"tag": "div", "fields": [
-            _field("运营确认人", ops_name),
-            _field("运营确认时间", ops_time),
+            *check_fields,
             _field("报表性质", "经营暂结（非最终账单）"),
             _field("最终核销预计", due_on),
             _field("报表行数", str(summary.get("report_rows", 0))),
@@ -1357,13 +1382,14 @@ def build_processed_card(
     }
 
 
-async def send_card(card: dict[str, Any], receive_id: str, receive_id_type: str = "chat_id") -> dict[str, Any]:
+async def send_card(card: dict[str, Any], receive_id: str, receive_id_type: str = "chat_id", *, send_uuid: str | None = None) -> dict[str, Any]:
     tok = await _tenant_token(CARD_APP_ID, CARD_APP_SECRET)
     return await _fs_json(
         "POST",
         f"{FEISHU}/im/v1/messages?receive_id_type={receive_id_type}",
         tok,
-        {"receive_id": receive_id, "msg_type": "interactive", "content": json.dumps(card, ensure_ascii=False)},
+        {"receive_id": receive_id, "msg_type": "interactive", "content": json.dumps(card, ensure_ascii=False),
+         **({"uuid": send_uuid} if send_uuid else {})},
     )
 
 
@@ -1679,10 +1705,12 @@ async def card_endpoint(
             return {"status": "skipped", "reason": "no_next_card", "kind": kind, "period": p}
 
     if summary is None:
-        summary = await audit(month=month, period=period, commit=False, run_cost_preview=(kind != "instruction"))
+        summary = await audit(month=month, period=period, commit=False, run_cost_preview=(kind != "instruction" and p < DIRECT_FINANCE_FROM))
 
     requested_kind = kind
     kind = "error" if summary.get("next_card") == "error" else (kind or summary.get("next_card") or "instruction")
+    if summary["period"] >= DIRECT_FINANCE_FROM and kind == "ops_operating":
+        kind = summary["next_card"]
     if summary.get("missing_stores") and kind in (
         "ops_operating", "ops_final", "finance_operating", "finance_final"
     ):
@@ -1734,9 +1762,33 @@ async def card_endpoint(
         if refresh_message_id and refresh_message_id != _text(status_fields.get("最后卡片 message_id")):
             raise ValueError("目标已不是当前审核卡，禁止覆盖旧卡")
         if kind == "finance_operating" and (send or refresh_message_id):
-            if current_state != "运营已确认":
+            if summary["period"] >= DIRECT_FINANCE_FROM:
+                if (
+                    summary.get("next_card") != "finance_operating"
+                    or not summary.get("operating_ready")
+                    or summary.get("ab_verified")
+                    or current_state in ("财务已确认暂结", "财务已确认终稿", "待最终核销")
+                    or await db.get_active_ml_close_month_work(summary["period"])
+                ):
+                    raise ValueError("当前暂结未达到直送条件或已经放行")
+                if send:
+                    if not ML_CLOSE_FINANCE_APPROVER_OPEN_ID:
+                        raise ValueError("林纯子的同应用身份缺失")
+                    receive_id, receive_id_type = ML_CLOSE_FINANCE_APPROVER_OPEN_ID, "open_id"
+                    previous = _last_result(status_fields)
+                    prior_card = _text(previous.get("direct_finance_message_id"))
+                    if (previous.get("review_source_hash") == summary["report_hash"]
+                            and prior_card
+                            and prior_card == _text(status_fields.get("最后卡片 message_id"))):
+                        return {"status": "ok", "deduped": True, "kind": kind,
+                                "period": summary["period"], "message_id": prior_card}
+            elif current_state != "运营已确认":
                 raise ValueError("请先完成运营确认，再生成财务审核卡")
             summary = await _prepare_finance_review(summary)
+            if summary["period"] >= DIRECT_FINANCE_FROM:
+                await _upsert_status(summary["period"], {"状态": WAITING_FINANCE})
+                if _text((await _get_status(summary["period"]) or {}).get("fields", {}).get("状态")) != WAITING_FINANCE:
+                    raise ValueError("待财务放行状态写后校验失败")
         card = build_card(kind, summary, status_fields)
         _bind_review_hash(card, summary)
         out = {"status": "ok", "kind": kind, "period": summary["period"], "summary": summary, "card": card}
@@ -1751,7 +1803,13 @@ async def card_endpoint(
                 if kind in ("finance_operating", "finance_final")
                 else ML_GROUP_ID
             )
-            sent = await send_card(card, target, receive_id_type)
+            direct = kind == "finance_operating" and summary["period"] >= DIRECT_FINANCE_FROM
+            if direct:
+                # Feishu deduplicates retries when a send succeeds but its response is lost.
+                send_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ml-review:{summary['period']}:{summary['report_hash']}:{target}:{_text(status_fields.get('最后按钮动作Key'))}"))
+                sent = await send_card(card, target, receive_id_type, send_uuid=send_uuid)
+            else:
+                sent = await send_card(card, target, receive_id_type)
             msg_id = (
                 sent.get("data", {}).get("message_id")
                 or sent.get("data", {}).get("message", {}).get("message_id")
@@ -1759,7 +1817,16 @@ async def card_endpoint(
             out["send_result"] = sent
             if msg_id:
                 tok = await _tenant_token()
-                await _upsert_status(summary["period"], {"最后卡片 message_id": msg_id}, tok)
+                update = {"最后卡片 message_id": msg_id}
+                if direct:
+                    current = await _get_status(summary["period"], tok) or {}
+                    result = _last_result(current.get("fields") or {})
+                    result["direct_finance_message_id"] = msg_id
+                    update["最后结果JSON"] = json.dumps(result, ensure_ascii=False)
+                await _upsert_status(summary["period"], update, tok)
+                out["message_id"] = msg_id
+            elif direct:
+                raise ValueError("财务卡发送未返回消息编号")
     return out
 
 
@@ -2253,7 +2320,18 @@ async def _confirm_action_impl(
         ),
     }
 
+    if (
+        period >= DIRECT_FINANCE_FROM
+        and action in {"ml_profit_ops_confirm", "ml_profit_ops_waive_gap", "ml_profit_ops_reject"}
+    ):
+        preflight = await audit(period=period, commit=False, run_cost_preview=False) if message_id != RETIRED_OCTOBER_CARD else {}
+        if not preflight.get("ab_verified"):
+            return {"status": "blocked", "action": action, "period": period,
+                    "reason": "经营暂结运营确认卡已停用，请按当前流程处理。", "feedback": {}}
     required_approver = confirmation_approvers.get(action)
+    if (period >= DIRECT_FINANCE_FROM and action == "ml_profit_finance_reject"
+            and not _resolve_ab_verified((await _get_status(period) or {}).get("fields") or {}, None)):
+        required_approver = (ML_CLOSE_FINANCE_APPROVER_OPEN_ID, "林纯子")
     if required_approver:
         required_open_id, required_name = required_approver
         if not required_open_id:
@@ -2422,10 +2500,10 @@ async def _confirm_action_impl(
                     f"当前月结状态为“{pre_state or '未知'}”，请先完成运营确认。"
                 )
         if action == "ml_profit_finance_operating_confirm" and pre_state not in (
-            "运营已确认", "财务已确认暂结"
+            "运营已确认", WAITING_FINANCE, "财务已确认暂结"
         ):
             return await _blocked_confirmation(
-                f"当前月结状态为“{pre_state or '未知'}”，请先完成运营确认。"
+                f"当前月结状态为“{pre_state or '未知'}”，尚未生成有效财务审核版。"
             )
         if action in final_ab_actions and not _resolve_ab_verified(pre_fields, None):
             return await _blocked_confirmation(
@@ -2605,7 +2683,7 @@ async def _confirm_action_impl(
                 discard_claim = True
         if not block_reason and action == "ml_profit_finance_operating_confirm":
             current_state = _text(current_fields.get("状态"))
-            if current_state not in ("运营已确认", "财务已确认暂结"):
+            if current_state not in ("运营已确认", WAITING_FINANCE, "财务已确认暂结"):
                 block_reason = f"当前月结状态为“{current_state or '未知'}”，请先完成运营确认。"
                 discard_claim = True
         current_message_id = _text(current_fields.get("最后卡片 message_id"))
@@ -2717,20 +2795,26 @@ async def _confirm_action_impl(
                             },
                         )
                         kind = recalc["audit"].get("next_card")
-                        next_card = build_card(kind, recalc["audit"])
+                        if kind != "finance_operating" or period < DIRECT_FINANCE_FROM:
+                            next_card = build_card(kind, recalc["audit"])
                         processed = build_processed_card(
                             month,
                             "已重新核算成本",
                             actor,
                             f"下一步卡片：{kind}",
                         )
-                        sent = await send_card(next_card, ML_GROUP_ID)
+                        if next_card:
+                            sent = await send_card(next_card, ML_GROUP_ID)
                         sent_id = _message_id(sent)
                         if sent_id:
                             await _upsert_status(period, {"最后卡片 message_id": sent_id}, tok)
         if block_reason:
             return await _blocked_confirmation(block_reason)
         feedback = await patch_or_fallback(message_id, processed, chat_id) if patch else {}
+        if kind == "finance_operating" and period >= DIRECT_FINANCE_FROM:
+            review = await card_endpoint(kind=kind, period=period, send=True)
+            sent = review.get("send_result", {})
+            next_card = review.get("card", {})
         return {"status": "ok", "action": action, "period": period, "recalc": recalc, "processed_card": processed, "feedback": feedback, "next_card": next_card, "next_kind": kind, "send_result": sent}
 
     summary = await audit(period=period, commit=False, run_cost_preview=False)
@@ -2832,6 +2916,8 @@ async def _confirm_action_impl(
                             )
                             if _text(live_summary.get("report_hash")) != approved_report_hash:
                                 block_reason = "确认期间报表内容已变化，当前版本需重新确认。"
+                            elif period >= DIRECT_FINANCE_FROM and not live_summary.get("ab_verified"):
+                                block_reason = "经营暂结无需运营确认，当前动作已拦截。"
                             elif live_summary.get("missing_stores"):
                                 block_reason = "本月缺少店铺数据，经营确认已拦截。"
                             elif (
@@ -2935,7 +3021,7 @@ async def _confirm_action_impl(
             if latest_failed:
                 block_reason = _ad_failure_message(latest_failed)
             latest_state = _text(latest_fields.get("状态"))
-            if not block_reason and latest_state not in ("运营已确认", "财务已确认暂结"):
+            if not block_reason and latest_state not in ("运营已确认", WAITING_FINANCE, "财务已确认暂结"):
                 block_reason = f"当前月结状态为“{latest_state or '未知'}”，请先完成运营确认。"
             if not block_reason and _ACTION_EPOCHS.get(period) != action_epoch:
                 block_reason = "生成前收到新的月结操作，本次经营暂结已拦截。"
@@ -2969,7 +3055,7 @@ async def _confirm_action_impl(
                     block_reason = "生成期间报表内容已变化，经营暂结写入已拦截。"
                 latest = await _get_status(period, tok) or {}
                 latest_fields = latest.get("fields") or {}
-                if _text(latest_fields.get("状态")) not in ("运营已确认", "财务已确认暂结"):
+                if _text(latest_fields.get("状态")) not in ("运营已确认", WAITING_FINANCE, "财务已确认暂结"):
                     block_reason = "生成期间月结状态已变化，经营暂结写入已拦截。"
                 if not block_reason and _ACTION_EPOCHS.get(period) != action_epoch:
                     block_reason = "生成期间收到新的月结操作，经营暂结写入已拦截。"
